@@ -1,61 +1,94 @@
 import re
-from .schemas import TransactionRequest, RiskEvaluation
+from .schemas import TransactionRequest, TriggeredRule
 
 
-def mask_pii(text: str) -> str:
-    """Masks raw account/card numbers to XXXX-XXXX-last4 and redacts PAN."""
-    # Mask 12-16 digit hyphenated or continuous numbers keeping last 4 digits
-    text = re.sub(
-        r"\b(?:\d{4}[-\s]?){2,3}(\d{4})\b",
-        r"XXXX-XXXX-\1",
-        text,
-    )
-    # Mask Indian PAN format (5 letters, 4 digits, 1 letter)
+def mask_account(account_number: str) -> str:
+    digits = re.sub(r"\D", "", str(account_number))
+    last4 = digits[-4:].rjust(4, "X") if digits else "XXXX"
+    return f"XXXX-XXXX-{last4}"
+
+
+def redact_pii(text: str, raw_account: str) -> str:
+    masked = mask_account(raw_account)
+    if raw_account:
+        text = text.replace(str(raw_account), masked)
+    text = re.sub(r"\b(?:\d{4}[-\s]?){2,3}(\d{4})\b", r"XXXX-XXXX-\1", text)
     text = re.sub(r"\b[A-Z]{5}\d{4}[A-Z]\b", "[REDACTED-PAN]", text)
     return text
 
 
-def evaluate_risk(txn: TransactionRequest) -> RiskEvaluation:
-    score = 0
-    triggered: list[str] = []
+def evaluate_risk(alert: TransactionRequest) -> tuple[int, str, list[TriggeredRule]]:
+    score = 10
+    rules: list[TriggeredRule] = []
+    amt = float(alert.amount_inr)
+    avg = max(1.0, float(alert.avg_monthly_txn_inr))
+    ratio = amt / avg
 
-    # 1. Spend spike against 30-day baseline (>= 3x baseline)
-    if txn.baseline_30d_avg > 0 and txn.amount >= 3 * txn.baseline_30d_avg:
+    if ratio >= 4:
         score += 35
-        triggered.append("SPEND_SPIKE_3X_BASELINE")
-    elif txn.baseline_30d_avg == 0 and txn.amount >= 25000:
+        rules.append(
+            TriggeredRule(
+                code="AMT_SPIKE_4X",
+                severity="HIGH",
+                points=35,
+                detail=f"Amount ₹{amt:,.0f} is {ratio:.1f}x customer baseline (₹{avg:,.0f}).",
+            )
+        )
+    elif ratio >= 2:
+        score += 18
+        rules.append(
+            TriggeredRule(
+                code="AMT_ELEVATED_2X",
+                severity="MEDIUM",
+                points=18,
+                detail=f"Amount ₹{amt:,.0f} is {ratio:.1f}x normal spend.",
+            )
+        )
+
+    if alert.txns_last_10m >= 4:
         score += 30
-        triggered.append("HIGH_VALUE_NO_BASELINE")
+        rules.append(
+            TriggeredRule(
+                code="VELOCITY_BURST",
+                severity="HIGH",
+                points=30,
+                detail=f"{alert.txns_last_10m} rapid {alert.channel} attempts detected within 10 minutes.",
+            )
+        )
 
-    # 2. 10-minute transaction velocity burst (>= 3 txns in 10 mins)
-    if txn.txns_last_10m >= 3:
-        score += 25
-        triggered.append("VELOCITY_BURST_10M")
+    if alert.location.strip().lower() != alert.home_city.strip().lower():
+        score += 22
+        rules.append(
+            TriggeredRule(
+                code="GEO_MISMATCH",
+                severity="MEDIUM",
+                points=22,
+                detail=f"Initiated from {alert.location}, differing from home city ({alert.home_city}).",
+            )
+        )
 
-    # 3. Geo-location mismatch against home city
-    if txn.txn_city.strip().lower() != txn.home_city.strip().lower():
-        score += 20
-        triggered.append("GEO_MISMATCH")
+    if 0 <= alert.hour_ist <= 4 and amt >= 15000:
+        score += 15
+        rules.append(
+            TriggeredRule(
+                code="ODD_HOUR_HIGH_VALUE",
+                severity="MEDIUM",
+                points=15,
+                detail=f"High-value transfer executed at {alert.hour_ist:02d}:00 IST.",
+            )
+        )
 
-    # 4. Odd-hour high-value transfer (00:00–04:59 IST and >= 20,000)
-    if 0 <= txn.hour_ist <= 4 and txn.amount >= 20000:
-        score += 25
-        triggered.append("ODD_HOUR_HIGH_VALUE")
+    if not rules:
+        rules.append(
+            TriggeredRule(
+                code="BASELINE_MATCH",
+                severity="LOW",
+                points=0,
+                detail="Amount, velocity, and location align with historical customer baseline.",
+            )
+        )
 
-    score = min(score, 100)
-
-    if score >= 75:
-        level = "CRITICAL"
-    elif score >= 50:
-        level = "HIGH"
-    elif score >= 25:
-        level = "MEDIUM"
-    else:
-        level = "LOW"
-
-    return RiskEvaluation(
-        risk_score=score,
-        risk_level=level,
-        triggered_rules=triggered,
-    )
-  
+    score = min(100, score)
+    decision = "TEMP_BLOCK" if score >= 70 else "STEP_UP_OTP" if score >= 40 else "APPROVE"
+    return score, decision, rules
+    
